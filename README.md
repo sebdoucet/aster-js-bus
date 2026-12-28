@@ -1,27 +1,82 @@
 # `@aster-js/bus`
 
-Lightweight, transport-agnostic Exchange + Binding + Transport Bridge message bus for Aster.js with built-in exchange safety, flow control, and IoC integration.
-
-## Architecture & Specifications
-
-- [`BUS-001`](../../specs/aster-js-bus/001-message-bus.md) — Core Exchange, Binding, Window Instance Targeting, RPC & Transport Bridge Architecture
-- [`BUS-002`](../../specs/aster-js-bus/002-exchange-safety-and-flow-control.md) — Built-In Exchange Safety, Partitioned Async Queues, Rate Limiting, Guards, Latching & Kill Switches
+Lightweight, transport-agnostic **Exchange + Binding + Transport Bridge** message bus for TypeScript and Aster.js, with window instance targeting, RPC request/reply, `@aster-js/ioc` integration, and built-in exchange safety & flow control.
 
 ## Key Features
 
-- **Exchanges & Routing**: `"exact"` (verbatim key equality) and `"pattern"` (`RegExp`) exchanges, exchange-to-exchange forwarding, and `@OnMessage` controller decorators.
-- **Pluggable Transports**: Built-in `MemoryBusTransport`, `BroadcastBusTransport` (`BroadcastChannel`), and `WebSocketBusTransport` with `inbound` / `outbound` / `duplex` directions, per-binding key matchers, loop prevention (`nodeId` / `instanceId`), bounded deduplication, and hop `ttl`.
-- **Window Targeting & RPC**: `instanceId`, `targetId`, `SubscribeOptions.targetOnly`, `bus.request(...)`, and `bus.reply(...)`.
+- **Exchanges & Routing**: `"exact"` (verbatim string equality) and `"pattern"` (`RegExp` + string) exchanges, cycle-safe exchange-to-exchange forwarding (`bindExchange`), and macrotask-scheduled asynchronous handler delivery.
+- **Pluggable Transports**: Built-in `MemoryBusTransport` (+ `MemoryBusHub`), `BroadcastBusTransport` (`BroadcastChannel`), and `WebSocketBusTransport` (shared multiplexed socket with exponential-backoff reconnect), with `inbound` / `outbound` / `duplex` directions, per-binding matchers, loop prevention (`sourceId === nodeId`), bounded FIFO deduplication (`2048` IDs), and hop `ttl`.
+- **Window Targeting & RPC**: Per-bus `instanceId` (alias of `nodeId`), unicast `targetId`, `SubscribeOptions.targetOnly`, `bus.request(...)` with timeouts, and `bus.reply(...)` over the built-in `__bus.reply` exchange.
+- **IoC & Decorators**: `configureBus(builder, cb)` for `@aster-js/ioc` registration, `@OnMessage(exchange, matcher, options?)` method decorator, `addBusHandler(builder, Controller)`, and `bindMessageHandlers(bus, instance)`.
 - **Built-In Exchange Safety (`ExchangeOptions` & `bus.safety`)**:
-  - **Frontend-Only & Origin Taint Isolation (`frontendOnly: true`)**: Stamps `x-luna-frontend-only: true` and bans outbound transport forwarding for `frontendOnly` exchanges and messages carrying `x-luna-origin: "terminal" | "ai-terminal"` or `x-luna-frontend-only: true`.
-  - **Per-Partition Bounded Async Queues (`partitionBy` + `queue`)**: Isolates each sender/session in a bounded async queue drained in `maxBatchPerTick` chunks so UI rendering never blocks.
-  - **Threshold & Violation Hard Disconnect**: Exceeding `disconnectThreshold` or `maxViolationsBeforeDisconnect` flushes the partition backlog and drops all subsequent messages at O(1) cost until explicitly reconnected via `bus.safety.reconnectPartition(...)`.
-  - **Exchange Kill Switch**: `bus.safety.killExchange(name)` / `resumeExchange(name)` immediately cuts off an exchange without tearing down shared multiplexed transports (optional `disconnectTransportOnKill: true` pauses dedicated transports).
-  - **Rate Limiting & Throttling (`rateLimit`)**: Token-bucket rate limiting with per-key overrides and `minIntervalMs` (`"drop"` or `"coalesce-latest"` trailing delivery).
-  - **Authorization Guards (`guards`)**: Ordered `IBusMessageGuard` chain supporting allow/deny verdicts and payload sanitization (`transformedMessage`).
-  - **Latching, Muting, Rejection-Burst Detection & Deduplication**: `latches` (`latchAfterCount`, `allowWhileLatched`, `bus.safety.unlockLatch`), `rejections` (`BusRejectionPolicy`, `bus.safety.recordRejection` / `clearRejections`, `rejection_burst` event), `mutePartition`, `setMutedKeys`, `contentDedupe`, LRU partition eviction (`maxPartitions`), live snapshots (`getSnapshot`), and `onSafetyEvent`.
+  - **Frontend-Only & Origin Taint Isolation**: `frontendOnly: true` stamps `x-luna-frontend-only: true` and blocks outbound transport forwarding for `frontendOnly` exchanges and messages tagged with `x-luna-origin: "terminal" | "ai-terminal"` or `x-luna-frontend-only: true`.
+  - **Per-Partition Bounded Async Queues**: `partitionBy` + `queue` isolates senders/sessions in bounded queues drained in `maxBatchPerTick` chunks with LRU partition eviction (`maxPartitions`).
+  - **Auto-Disconnect Circuit Breaker & Kill Switch**: Exceeding `disconnectThreshold` or `maxViolationsBeforeDisconnect` flushes the partition and drops subsequent messages in O(1) until `bus.safety.reconnectPartition(...)`. `bus.safety.killExchange(...)` / `resumeExchange(...)` cuts off an exchange without tearing down shared multiplexed transports.
+  - **Guards, Rate Limiting, Throttling, Latches & Deduplication**: Ordered `IBusMessageGuard` allow/deny + payload sanitization, token-bucket `rateLimit` with `perKey` overrides and `"drop"` / `"coalesce-latest"` throttling, `latches` (`latchAfterCount`, `allowWhileLatched`), `rejections` burst detection, `contentDedupe`, muting, live snapshots (`getSnapshot`), and `onSafetyEvent`.
 
-## Example: Protected Exchange
+## Install
+
+```bash
+npm install @aster-js/bus
+```
+
+## Quick Start
+
+### Standalone Bus (Pub/Sub & RPC)
+
+```ts
+import { DefaultMessageBus } from "@aster-js/bus";
+
+const bus = new DefaultMessageBus();
+bus.declareExchange("app.events", "pattern");
+bus.declareExchange("app.rpc", "exact");
+
+// Pattern subscription
+const sub = bus.subscribe<{ docId: string }>("app.events", /^docs\./, msg => {
+    console.log(msg.routingKey, msg.payload.docId);
+});
+
+await bus.publish("app.events", "docs.opened", { docId: "readme" });
+
+// RPC request / reply
+bus.subscribe<{ x: number }>("app.rpc", "math.double", async msg => {
+    await bus.reply(msg, msg.payload.x * 2);
+});
+
+const doubled = await bus.request<{ x: number }, number>("app.rpc", "math.double", { x: 21 }, 2_000);
+console.log(doubled); // 42
+
+sub[Symbol.dispose]();
+bus[Symbol.dispose]();
+```
+
+### IoC Container & `@OnMessage`
+
+```ts
+import { IoCKernel } from "@aster-js/ioc";
+import { configureBus, addBusHandler, OnMessage, IBusMessage, IMessageBus } from "@aster-js/bus";
+
+class DocsController {
+    @OnMessage("shell.events", /^docs\./)
+    onDocEvent(msg: IBusMessage<{ path: string }>): void {
+        console.log(`Doc event ${msg.routingKey}: ${msg.payload.path}`);
+    }
+}
+
+const builder = IoCKernel.create();
+configureBus(builder, bus => {
+    bus.declareExchange("shell.events", "pattern");
+});
+addBusHandler(builder, DocsController);
+
+const kernel = builder.build();
+await kernel.start();
+
+const bus = kernel.services.get(IMessageBus, true);
+await bus.publish("shell.events", "docs.saved", { path: "guide.md" });
+```
+
+### Protected Exchange (Safety & Flow Control)
 
 ```ts
 import { configureBus, WebSocketBusTransport } from "@aster-js/bus";
@@ -58,10 +113,23 @@ configureBus(builder, bus => {
 });
 ```
 
+## AI-Ready Documentation
+
+- **[`llms.txt`](./llms.txt)** — Concise LLM discovery index & quick-start entry point.
+- **[`AGENTS.md`](./AGENTS.md)** — Complete, self-contained AI coding-agent reference (exact TypeScript signatures, transports, loop/TTL/dedupe rules, safety pipeline execution order, and common pitfalls).
+
+## Documentation Guides
+
+| Guide | Topics Covered |
+| :--- | :--- |
+| [`doc/architecture-and-transports.md`](./doc/architecture-and-transports.md) | Exchanges (`exact` vs `pattern`), exchange forwarding, `@OnMessage` & IoC, window targeting (`instanceId`/`targetId`/`targetOnly`), RPC (`request`/`reply`), built-in & custom transports |
+| [`doc/safety-and-flow-control.md`](./doc/safety-and-flow-control.md) | `frontendOnly` & origin tainting, partitioned async queues, auto-disconnect & reconnect, kill switches, token-bucket rate limiting & `coalesce-latest`, guards, latches, rejection bursts, muting, snapshots & `onSafetyEvent` |
+
 ## Commands
 
 ```bash
 npm run build       # Compile TypeScript declarations and ESM output to ./lib
 npm run test:node   # Run full Mocha/Chai/Sinon test suite in Node (headless)
 npm test            # Run Karma + ChromeHeadless browser test suite
+npm run debug       # Run Karma in interactive debug mode
 ```

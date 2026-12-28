@@ -1,0 +1,51 @@
+# @aster-js/bus
+
+> Lightweight, transport-agnostic Exchange + Binding + Transport Bridge message bus for TypeScript and Aster.js featuring exact/pattern exchanges, window instance targeting, RPC request/reply, IoC/@OnMessage integration, pluggable transports (Memory, BroadcastChannel, WebSocket), and built-in exchange safety & flow control.
+
+## Core Mental Model
+
+- **Exchanges**: Declared via `declareExchange(name, type?, options?)` with `type: "exact"` (verbatim string equality; rejects `RegExp`) or `"pattern"` (`string` or `RegExp` matchers). A built-in `"__bus.reply"` (`BUS_REPLY_EXCHANGE`) exact exchange is pre-declared on every bus for RPC replies.
+- **Async Delivery & Loop Safety**: Every local handler and outbound transport send is scheduled asynchronously on the macrotask queue (`setTimeout(..., 0)`). Bridged transports enforce `sourceId === nodeId` loop blocking, bounded FIFO message ID deduplication (`2048` entries), origin-transport exclusion, exchange cycle tracking (`visitedExchanges`), and hop `ttl` (default `4`, decremented per outbound hop).
+- **Window Targeting & RPC**: Every bus has a unique `instanceId` (alias of `nodeId`). Publishing with `targetId` delivers strictly to the matching bus instance (self-targeted messages never leave the local bus); `SubscribeOptions.targetOnly: true` ignores untargeted broadcasts. `bus.request()` + `bus.reply()` implement correlated RPC over `BUS_REPLY_EXCHANGE`.
+- **Built-In Exchange Safety (`ExchangeOptions` & `bus.safety`)**: Optional per-exchange `ExchangeSafetyPipeline` supporting `frontendOnly` + origin taint outbound bans, per-partition bounded async queues (`maxBatchPerTick`, LRU `maxPartitions`), threshold & violation auto-disconnect circuit breakers, exchange kill switches, ordered `IBusMessageGuard`s (deny or sanitize), content deduplication, latches (`latchAfterCount`, `allowWhileLatched`), token-bucket rate limiting + `coalesce-latest` throttling, rejection-burst tracking, muting, snapshots, and `onSafetyEvent`.
+
+## Quick Start
+
+```ts
+import { IoCKernel } from "@aster-js/ioc";
+import {
+    configureBus, addBusHandler, OnMessage, IBusMessage, IMessageBus, BroadcastBusTransport
+} from "@aster-js/bus";
+
+class ShellController {
+    @OnMessage("shell.events", /^docs\./)
+    onDocEvent(msg: IBusMessage<{ path: string }>): void {
+        console.log(msg.routingKey, msg.payload.path);
+    }
+}
+
+const builder = IoCKernel.create();
+configureBus(builder, bus => {
+    bus.declareExchange("shell.events", "pattern")
+       .bindTransport("shell.events", new BroadcastBusTransport("app-shell"), {
+           direction: "duplex",
+           matcher: /^docs\./
+       });
+});
+addBusHandler(builder, ShellController);
+
+const kernel = builder.build();
+await kernel.start();
+
+const bus = kernel.services.get(IMessageBus, true);
+await bus.publish("shell.events", "docs.opened", { path: "intro.md" });
+```
+
+## AI & Master Reference
+
+- [AGENTS.md](./AGENTS.md): Complete, self-contained AI coding-agent reference covering every exported interface, class, type, decorator, transport, IoC helper, loop/TTL/dedupe rule, exact safety pipeline order, and common pitfalls.
+
+## Documentation Guides
+
+- [Architecture & Transports](./doc/architecture-and-transports.md): Exchanges (`exact` vs `pattern`), exchange-to-exchange forwarding, `@OnMessage` & IoC wiring, window targeting (`instanceId`/`targetId`/`targetOnly`), RPC (`request`/`reply`), built-in transports (`MemoryBusTransport`, `BroadcastBusTransport`, `WebSocketBusTransport`), and authoring custom `IBusTransport` implementations.
+- [Safety & Flow Control](./doc/safety-and-flow-control.md): `frontendOnly` & origin taint isolation, partitioned bounded async queues, threshold & violation auto-disconnect, kill switches, token-bucket rate limiting & `coalesce-latest` throttling, authorization guards, latches, rejection-burst detection, muting, snapshots, and `onSafetyEvent`.
